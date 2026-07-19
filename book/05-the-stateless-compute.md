@@ -27,6 +27,61 @@ That distinction will prevent several misconceptions as we follow the transactio
 
 Neon does not replace PostgreSQL's parser, planner, executor, type system, lock manager, transaction manager, or buffer manager. The compute node is a patched PostgreSQL distribution with a shared-preload extension in [`pgxn/neon`](../pgxn/neon). Most SQL behavior therefore remains PostgreSQL behavior.
 
+### Which PostgreSQL binary actually runs?
+
+The direct answer is that Neon does **not** run an unmodified server binary from the public PostgreSQL packages. It maintains downstream PostgreSQL source trees for every supported major version. In this checkout, [`vendor/postgres-v14`](../vendor/postgres-v14), [`vendor/postgres-v15`](../vendor/postgres-v15), [`vendor/postgres-v16`](../vendor/postgres-v16), and [`vendor/postgres-v17`](../vendor/postgres-v17) are Git submodules pointing at branches of Neon's PostgreSQL fork. The top-level build configures and installs those trees under `pg_install/v14` through `pg_install/v17`, embedding the exact source revision in PostgreSQL's extra version string.
+
+Calling this a Neon PostgreSQL **distribution** does not mean Neon wrote a second SQL database and copied PostgreSQL's interface. The great majority of the executable remains upstream PostgreSQL. Neon periodically incorporates upstream fixes and minor releases into its maintained branches, then carries a bounded patch set needed by remote storage and page-at-LSN recovery. The result still speaks the PostgreSQL client protocol and still uses PostgreSQL's catalogs, query engine, MVCC, locks, types, and extension framework. A normal matching `psql` client or driver can connect to it. The server binary itself is not interchangeable with a stock package, however: a stock server lacks Neon's startup, storage, WAL, and recovery contracts, and some Neon WAL records deliberately extend the upstream format.
+
+This distinction matters operationally. Installing `postgresql-17` from an operating-system repository can provide client tools, but substituting its `postgres` executable for Neon's built `pg_install/v17/bin/postgres` does not produce a Neon compute. Conversely, the custom server binary alone does not produce elasticity or high availability. It must be loaded with the Neon integration library, configured for the correct timeline and storage endpoints, and joined to pageservers, a safekeeper quorum, and the external lifecycle and routing machinery described later.
+
+### Four mechanisms cooperate
+
+It is tempting to ask whether Neon is “a fork,” “an extension,” or “a shim.” The accurate answer is that it uses several mechanisms at different boundaries:
+
+```text
+application and PostgreSQL client protocol
+                    |
+        mostly upstream PostgreSQL engine
+     parser | planner | executor | MVCC | locks
+                    |
+       Neon-patched PostgreSQL core
+  hooks, startup rules, WAL details, redo support
+                    |
+   shared-preloaded neon.so integration library
+ remote smgr | LFC | page protocol | walproposer
+             /                    \
+      pageserver              safekeeper quorum
+             \                    /
+      compute_ctl + external scheduler and routing
+```
+
+The first mechanism is the **source-code fork**. Core patches expose or widen hooks that an ordinary extension cannot reach, and they change behavior where correctness depends on PostgreSQL itself. Examples include making the storage-manager table replaceable, carrying relation persistence to that interface, starting from a pageserver-generated `neon.signal` point without a normal checkpoint record, adding information to selected WAL records, arranging shutdown so the walproposer can transmit the final checkpoint, and supporting targeted page redo. [`docs/core_changes.md`](../docs/core_changes.md) inventories these patches and, importantly, describes how each might eventually move upstream or into an extension. The repository's stated direction is to minimize core changes, not to put every Neon feature into the fork.
+
+The fork also adds two executable modes that reveal the hybrid design. `postgres --sync-safekeepers` dispatches through patched startup code into the walproposer module so `compute_ctl` can establish a safe term and LSN before a normal postmaster exists. `postgres --wal-redo` dispatches into `neon_walredo.so`; the pageserver uses that separate helper—restricted with seccomp on supported builds—to reuse PostgreSQL's version-matched redo routines for one page instead of reimplementing every access method in Rust. In both cases the fork supplies an early entry point while a separately built module supplies most of the feature.
+
+The second mechanism is the **shared-preload library** [`neon.so`](../pgxn/neon/Makefile). It is built with PostgreSQL's normal PGXS extension machinery, but `shared_preload_libraries = 'neon'` loads it while the postmaster is starting, before ordinary sessions exist. That early position lets `_PG_init` reserve shared memory, register lightweight-lock tranches, install hooks, define configuration variables, and start background workers. The library supplies the remote storage-manager implementation, page-service communication, Local File Cache, relation-size cache, WAL proposer, prefetch machinery, DDL integration, and related monitoring. The patched core provides safe attachment points; `neon.so` puts most Neon-specific compute behavior behind them.
+
+PostgreSQL 16 and 17 show another split inside this layer. Patched heap code emits Neon-specific WAL records under a custom resource-manager ID, while [`neon_rmgr.so`](../pgxn/neon_rmgr/neon_rmgr.c) registers the redo, description, and decoding callbacks for those records. `neon.so` loads that companion module automatically, and the wal-redo helper loads it for page reconstruction. Core chooses when to emit the richer record; the resource-manager extension supplies the callbacks that Neon-loaded PostgreSQL processes use to interpret it. Neither half alone is sufficient.
+
+The third mechanism is the per-database **SQL extension** created with `CREATE EXTENSION neon`. This uses the same installed module but serves a different purpose. Its versioned `neon--*.sql` files create SQL-visible functions and views such as cluster-size, backpressure, and local-cache introspection. `compute_ctl` creates or upgrades those catalog objects on its configuration connection while applying a compute specification; like every PostgreSQL SQL extension, the objects exist only in a database where that command has run. Merely running `CREATE EXTENSION neon` in a stock, already-started PostgreSQL process would be too late to install the early storage and shared-memory behavior, and the stock core would still lack the required hooks. Likewise, preloading `neon.so` does not by itself create SQL objects in any database. “Preloaded library” and “SQL extension” are two phases that happen to share one binary.
+
+The fourth mechanism lives outside PostgreSQL. [`compute_ctl`](../compute_tools/src/bin/compute_ctl.rs) is launched with the matching patched binary path, obtains a slim basebackup at a chosen LSN, writes `PGDATA` and PostgreSQL configuration, applies catalog changes, starts and monitors the process, and coordinates shutdown. Pageservers implement the versioned page store and page reconstruction. Safekeepers implement replicated WAL durability. The proxy and an external scheduler decide where a compute runs and where clients reconnect. These are services and supervisors, not PostgreSQL extensions.
+
+Neon's remote page integration is therefore closer to an in-process **storage adapter** than to a transparent filesystem shim. PostgreSQL calls a patched, extensible `smgr` interface, and `neon.so` deliberately routes permanent relation operations to the pageserver protocol. Temporary and unlogged files can still use PostgreSQL's ordinary `md` storage manager. Other state, including some SLRU access, does not naturally pass through relation `smgr`; that is why this revision still needs targeted core changes rather than relying on FUSE, `LD_PRELOAD`, or a network filesystem that pretends remote history is a local directory.
+
+The division becomes concrete when mapped to the features in Harbor Bank's design:
+
+| Capability | Patched PostgreSQL core | In-process Neon library | External Neon components |
+| --- | --- | --- | --- |
+| Execute the transfer transaction | Retains upstream SQL, MVCC, locking, and WAL machinery; carries required WAL-format additions | Installs hooks but does not replace the executor | None on the SQL path until storage or commit is needed |
+| Fetch a permanent page after a cache miss | Exposes storage-manager and prefetch hooks and tracks required LSN context | Implements remote `smgr`, pagestream communication, prefetch, and LFC | Pageserver returns page `P` at LSN `L` |
+| Acknowledge `COMMIT` across three zones | Supplies WAL and the shutdown/backpressure integration points | Walproposer leads term negotiation, streams WAL, and turns quorum progress into PostgreSQL replication feedback | Safekeepers durably record votes and accept a quorum prefix |
+| Replace `ledger-primary` after `az-a` fails | Understands the Neon bootstrap signal and recovery point | Reinstalls remote storage behavior in the new process | Controller, pageserver, `compute_ctl`, scheduler, and proxy attach storage, start compute, and reroute clients |
+| Create a branch or PITR view | Runs ordinary PostgreSQL against the selected history | Requests pages using that timeline and LSN contract | Pageserver ancestry and control-plane metadata create the branch without copying all pages |
+
+No one row is achieved by “the fork” alone. In particular, the three-AZ HA property comes from the combination of a WAL-producing PostgreSQL compute, the in-process proposer, one safekeeper per failure domain, recoverable pageserver state, fencing, replacement capacity, and routing automation. A custom binary with all three safekeepers in one zone is not highly available; three well-placed safekeepers without replacement compute orchestration preserve data but do not restore service.
+
 At postmaster startup, `_PG_init` in [`pgxn/neon/neon.c`](../pgxn/neon/neon.c) assembles the Neon-specific parts of the process. It initializes the remote page-store client, relation-size cache, Local File Cache, WAL proposer, last-written-LSN cache, prefetch communicator, extension download support, DDL hooks, and logical-replication monitoring. It also installs callbacks needed for on-demand WAL reads and read-replica startup.
 
 The most consequential hook is at PostgreSQL's storage-manager, or `smgr`, boundary. Internally, PostgreSQL identifies a relation by tablespace, database, and relation identifiers. Each relation has forks—for example, the main data fork, free-space map, visibility map, and initialization fork—and each fork is an array of fixed-size blocks. Higher layers ask smgr to create a relation, find its size, read blocks, extend it, truncate it, or write blocks. They do not need to know whether the implementation uses local files.
@@ -104,6 +159,6 @@ For PostgreSQL background, the official documentation gives compact introduction
 
 ## Source trail
 
-The primary code paths for this chapter are `_PG_init` in [`pgxn/neon/neon.c`](../pgxn/neon/neon.c), `pg_init_libpagestore` in [`pgxn/neon/libpagestore.c`](../pgxn/neon/libpagestore.c), and the `neon_smgr` table in [`pgxn/neon/pagestore_smgr.c`](../pgxn/neon/pagestore_smgr.c). In the pinned PostgreSQL 17 fork, [`src/include/storage/smgr.h`](../vendor/postgres-v17/src/include/storage/smgr.h) exposes the hooks, relpersistence argument, and unlogged-build phases; [`src/include/access/neon_xlog.h`](../vendor/postgres-v17/src/include/access/neon_xlog.h) defines the command-ID-bearing records; and [`src/backend/commands/sequence.c`](../vendor/postgres-v17/src/backend/commands/sequence.c) shows `SEQ_LOG_VALS` set to zero. The broader patch inventory is [`docs/core_changes.md`](../docs/core_changes.md), while compute modes are defined in [`libs/compute_api/src/spec.rs`](../libs/compute_api/src/spec.rs).
+The primary code paths for this chapter are `_PG_init` in [`pgxn/neon/neon.c`](../pgxn/neon/neon.c), `pg_init_libpagestore` in [`pgxn/neon/libpagestore.c`](../pgxn/neon/libpagestore.c), the `neon_smgr` table in [`pgxn/neon/pagestore_smgr.c`](../pgxn/neon/pagestore_smgr.c), and custom WAL callback registration in [`pgxn/neon_rmgr/neon_rmgr.c`](../pgxn/neon_rmgr/neon_rmgr.c). In the pinned PostgreSQL 17 fork, [`src/include/storage/smgr.h`](../vendor/postgres-v17/src/include/storage/smgr.h) exposes the hooks, relpersistence argument, and unlogged-build phases; [`src/include/access/neon_xlog.h`](../vendor/postgres-v17/src/include/access/neon_xlog.h) defines the command-ID-bearing records; and [`src/backend/commands/sequence.c`](../vendor/postgres-v17/src/backend/commands/sequence.c) shows `SEQ_LOG_VALS` set to zero. The broader patch inventory is [`docs/core_changes.md`](../docs/core_changes.md), while compute modes are defined in [`libs/compute_api/src/spec.rs`](../libs/compute_api/src/spec.rs).
 
 Next: [Chapter 6 — The Write Path](06-the-write-path.md).

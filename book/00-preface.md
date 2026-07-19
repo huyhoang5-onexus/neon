@@ -38,7 +38,7 @@ The first part builds a mental model. The middle follows the write path, storage
 | [02](02-postgres-primer.md) | Which PostgreSQL internals does Neon rely on? |
 | [03](03-a-transaction-walks-through-neon.md) | Where does one transaction travel end to end? |
 | [04](04-identities-time-and-state.md) | What do tenant, timeline, generation, shard, and all the LSNs mean? |
-| [05](05-the-stateless-compute.md) | What is actually stateless about a Neon compute? |
+| [05](05-the-stateless-compute.md) | Which PostgreSQL distribution runs, how do the fork and extension cooperate, and what is actually stateless? |
 | [06](06-the-write-path.md) | How does an update become durable without writing its page remotely? |
 | [07](07-safekeepers-and-consensus.md) | How does a safekeeper quorum fence writers and preserve WAL? |
 | [08](08-from-wal-to-versioned-pages.md) | How is PostgreSQL WAL transformed into a page-keyed history? |

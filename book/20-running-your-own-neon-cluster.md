@@ -383,7 +383,7 @@ For this unsharded example, a renderer starts from the following shape. Replace 
       "state": null,
       "roles": [],
       "databases": [],
-      "postgresql_conf": "listen_addresses='0.0.0.0'\nport=55432\nneon.safekeeper_conninfo_options='sslmode=verify-full sslrootcert=/etc/neon/tls/storage-ca.crt'\n",
+      "postgresql_conf": "shared_preload_libraries='neon'\nlisten_addresses='0.0.0.0'\nport=55432\nneon.safekeeper_conninfo_options='sslmode=verify-full sslrootcert=/etc/neon/tls/storage-ca.crt'\n",
       "settings": null
     },
     "delta_operations": null,
@@ -446,6 +446,8 @@ For this unsharded example, a renderer starts from the following shape. Replace 
   }
 }
 ```
+
+The `shared_preload_libraries='neon'` line is mandatory. The external scheduler or control plane supplies it; `compute_ctl` writes the supplied settings but does not universally add Neon on the caller's behalf. Without the preload, the patched PostgreSQL binary can start, but `_PG_init` does not install the remote storage manager, Local File Cache, or walproposer, so it is not a usable Neon compute.
 
 At this revision, `tls_experimental` makes `compute_ctl` apply the supplied server certificate to PostgreSQL as well as protecting its own configured endpoint; the name is a warning to revalidate this mechanism on upgrade. Mount the separate storage CA file referenced by the pageserver URL and walproposer setting. The numeric `safekeepers_generation` above is a placeholder, not permission to assume generation 1. Prove with a rejected bad certificate that the pageserver and steady-state walproposer connections verify the intended server. Do not mistake that result for protection of the earlier `compute_ctl` safekeeper-synchronization connection: in this revision it remains `NoTls`. Prove network isolation or tunnel enforcement for that connection, or deploy a reviewed source fix that gives it a verifying TLS connector and then make plaintext unreachable.
 
